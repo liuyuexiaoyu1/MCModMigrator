@@ -15,15 +15,22 @@ def parse_args():
     p = argparse.ArgumentParser(description="MCModMigrator")
     p.add_argument("--cli", action="store_true", help="使用命令行模式")
     p.add_argument("--src-root", help="源 .minecraft 根目录或服务端根目录")
-    p.add_argument("--src-version", help="源客户端版本名")
+    p.add_argument("--src-version", default=None,
+                   help="源客户端版本名（显式传空字符串 \"\" 表示非版本隔离共享根目录）")
     p.add_argument("--target-root", help="目标 .minecraft 根目录或服务端根目录")
-    p.add_argument("--target-version", default="", help="目标客户端版本名（留空=非版本隔离）")
+    p.add_argument("--target-version", default=None,
+                   help="目标客户端版本名（显式传空字符串 \"\" 表示非版本隔离共享根目录）")
     p.add_argument("--target-loader", choices=LOADERS, help="目标加载器")
     p.add_argument("--target-mc", help="目标 Minecraft 版本")
-    p.add_argument("--yes", action="store_true", help="自动确认所有询问")
+    p.add_argument("--yes", action="store_true",
+                   help="无人值守模式：自动确认已确认身份的受限小版本兼容候选（不自动批准 Fork/身份不明/未知兼容，默认暂缓 >5GB 大目录）")
+    p.add_argument("--migrate-big-folders", action="store_true",
+                   help="显式授权迁移超过 5GB 的大目录（在 --yes 或非交互模式下默认暂缓）")
     p.add_argument("--threads", type=int, default=4, help="并发下载线程数 (1-16，默认 4)")
     p.add_argument("--analysis-threads", type=int, default=8,
                    help="并发分析线程数 (1-16，默认 8)")
+    p.add_argument("--github-probe-limit", type=int, default=3,
+                   help="GitHub 单个 Release 最大候选 JAR 探测数 (1-20，默认 3)")
     p.add_argument("--no-system-proxy", action="store_true", help="不使用系统代理")
     p.add_argument("--no-failures", action="store_true",
                    help="不打印匹配失败清单")
@@ -59,8 +66,8 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\n已取消。")
-        sys.exit(1)
+        print("\n已由用户取消。")
+        sys.exit(130)
     except requests.RequestException as e:
         print("\n网络错误: %s" % e)
         sys.exit(1)

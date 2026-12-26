@@ -95,39 +95,128 @@ class ModGraph:
 PRERELEASE_RANK = {"alpha": 1, "beta": 2, "rc": 3}
 
 
-def version_satisfies(version, constraint):
+_MAVEN_RANGE_RE = re.compile(r"[\[\(][^\]\)]*[\]\)]")
+
+
+def _check_maven_interval_state(version, token):
+    """Return True (compatible), False (incompatible), or None (unparseable/unknown)."""
+    if len(token) < 2:
+        return None
+    left, right = token[0], token[-1]
+    body = token[1:-1].strip()
+    if "," not in body:
+        if not body:
+            return False
+        if left == "[" and right == "]":
+            return _version_cmp_state(version, "==" + body)
+        return False
+    lo, hi = [x.strip() for x in body.split(",", 1)]
+    if not lo and not hi:
+        return False
+    res_lo = True
+    res_hi = True
+    if lo:
+        op_lo = ">=" if left == "[" else ">"
+        res_lo = _version_cmp_state(version, op_lo + lo)
+        if res_lo is False:
+            return False
+    if hi:
+        op_hi = "<=" if right == "]" else "<"
+        res_hi = _version_cmp_state(version, op_hi + hi)
+        if res_hi is False:
+            return False
+    if res_lo is None or res_hi is None:
+        return None
+    return True
+
+
+def _check_maven_interval(version, token):
+    return _check_maven_interval_state(version, token) is True
+
+
+def version_satisfies_state(version, constraint):
+    """
+    Three-state version constraint evaluation (VER-07b):
+      True  -> Compatible
+      False -> Incompatible
+      None  -> Unknown (malformed / unparseable constraint or version)
+    """
     constraint = (constraint or "").strip()
     if not constraint or constraint == "*":
         return True
+    if not _vkey(version):
+        return None
     parts = [p for p in re.split(r"\|\|", constraint) if p.strip()]
     if len(parts) > 1:
-        return any(version_satisfies(version, p) for p in parts)
+        branch_states = [version_satisfies_state(version, p) for p in parts]
+        if any(s is True for s in branch_states):
+            return True
+        if any(s is None for s in branch_states):
+            return None
+        return False
+
+    # Maven / Forge bracketed version range(s), e.g. "[1.0,2.0)", "[1.0]", "[1.0,2.0),[3.0,4.0)"
+    if constraint[0] in "[(" and constraint[-1] in "])":
+        tokens = _MAVEN_RANGE_RE.findall(constraint)
+        stripped = _MAVEN_RANGE_RE.sub("", constraint).replace(",", "").strip()
+        if tokens and not stripped:
+            states = [_check_maven_interval_state(version, tok) for tok in tokens]
+            if any(s is True for s in states):
+                return True
+            if any(s is None for s in states):
+                return None
+            return False
+        # Unmatched or malformed bracket range (e.g. "[1.0,2.0)[bad")
+        return None
+    if constraint[0] in "[(" or constraint[-1] in "])":
+        return None
+
     checks = []
     for c in re.split(r"[,\s]+", constraint):
         if not c:
             continue
         if c.startswith("~") or c.startswith("^"):
-            checks.extend(_expand_tilde_caret(c))
+            expanded = _expand_tilde_caret(c)
+            if expanded is None:
+                return None
+            checks.extend(expanded)
         else:
             checks.append(c)
-    return all(_version_cmp(version, c) for c in checks)
+    if not checks:
+        return False
+    saw_unknown = False
+    for c in checks:
+        st = _version_cmp_state(version, c)
+        if st is False:
+            return False
+        if st is None:
+            saw_unknown = True
+    return None if saw_unknown else True
+
+
+def version_satisfies(version, constraint):
+    return version_satisfies_state(version, constraint) is True
 
 
 def _expand_tilde_caret(c):
     op, body = c[0], c[1:]
     nums = _vkey(body)
+    if not nums:
+        return None
     body_has_dash = body.endswith("-")
     body_core = body[:-1] if body_has_dash else body
     lo = body_core
     if op == "~":
         if len(nums) >= 2:
             hi = "%d.%d.0-" % (nums[0], nums[1] + 1)
+        elif len(nums) == 1:
+            hi = "%d.0.0-" % (nums[0] + 1)
         else:
-            hi = "%d.%d.0-" % (nums[0], 1)
-        if not body_has_dash and "-" not in body_core:
+            return None
+        if not body_has_dash and "-" not in body_core and nums:
             lo = ".".join(str(x) for x in (nums + [0, 0, 0])[:3])
         return [">=" + lo + ("-" if body_has_dash else ""), "<" + hi]
-    hi = "%d.0.0-" % ((nums[0] if nums else 0) + 1)
+    hi = "%d.0.0-" % (nums[0] + 1)
     return [">=" + lo + ("-" if body_has_dash else ""), "<" + hi]
 
 
@@ -172,39 +261,60 @@ def _vcmp(a, b, b_low_pre=False):
     return (len(pa) > len(pb)) - (len(pa) < len(pb))
 
 
-def _version_cmp(version, c):
+def _is_wildcard_version(c):
+    core = c.partition("+")[0].partition("-")[0]
+    segs = [s for s in core.split(".") if s != ""]
+    return any(s in ("x", "X", "*") for s in segs)
+
+
+def _version_cmp_state(version, c):
     c = c.strip()
-    head, tail = (c[:1] if c else ""), (c[-1:] if c else "")
+    if not c:
+        return False
+    head, tail = c[:1], c[-1:]
     if head in "[(" or tail in "])":
-        op = {"]": "<=", ")": "<"}.get(tail, "==")
-        if head == "[":
-            op = ">="
-        elif head == "(":
-            op = ">"
-        if tail in "])":
-            op = {"]": "<=", ")": "<"}.get(tail, op)
-        c = c.strip("[]()")
-        m = re.match(r"^(>=|<=|>|<|==)?\s*(.+)$", c)
-        if m.group(1):
-            op = m.group(1)
-            c = m.group(2).strip()
-    else:
-        m = re.match(r"^(>=|<=|>|<|==)?\s*(.+)$", c)
-        op = m.group(1) or "=="
-        c = m.group(2).strip()
-    if not c or c == "*":
+        if head in "[(" and tail in "])":
+            return _check_maven_interval_state(version, c)
+        return None
+    m = re.match(r"^(>=|<=|!=|==|=|>|<)?\s*(.+)$", c)
+    if not m:
+        return None
+    op = m.group(1) or "=="
+    body = m.group(2).strip()
+    if op == "=":
+        op = "=="
+    if not body:
+        return None
+    if body == "*":
         return True
     low_pre = False
-    if c.endswith("-"):
-        c = c[:-1]
+    if body.endswith("-"):
+        body = body[:-1]
         low_pre = True
-    if "x" in c.lower() or "*" in c:
-        head = c.split("x")[0].split("X")[0].split("*")[0]
-        b = [int(x) for x in re.findall(r"\d+", head)]
+    if not body:
+        return None
+    if op in ("==", "!=") and _is_wildcard_version(body):
+        core = body.partition("+")[0].partition("-")[0]
+        prefix = []
+        for seg in core.split("."):
+            if seg in ("x", "X", "*"):
+                break
+            if not seg.isdigit():
+                return None
+            prefix.append(int(seg))
+        if not prefix:
+            return True if op == "==" else False
         a = _vkey(version)
-        if len(a) < len(b):
-            return False
-        return a[:len(b)] == b
-    cmpv = _vcmp(version, c, low_pre)
-    return {"==": cmpv == 0, ">": cmpv > 0, ">=": cmpv >= 0,
+        matched = len(a) >= len(prefix) and a[:len(prefix)] == prefix
+        return matched if op == "==" else (not matched)
+    # Require valid numeric version core (e.g. "1.20.1", "26.4-pre1"); reject garbage like "invalid_expr"
+    core = body.partition("+")[0].partition("-")[0]
+    if not core or not re.match(r"^\d+(?:\.\d+)*$", core):
+        return None
+    cmpv = _vcmp(version, body, low_pre)
+    return {"==": cmpv == 0, "!=": cmpv != 0, ">": cmpv > 0, ">=": cmpv >= 0,
             "<": cmpv < 0, "<=": cmpv <= 0}[op]
+
+
+def _version_cmp(version, c):
+    return _version_cmp_state(version, c) is True

@@ -24,9 +24,12 @@ if not os.path.exists(VENV_PY):
 def make_client(mc_root, version, loader_marker, mods=None, extra_dirs=None, extra_files=None):
     vdir = os.path.join(mc_root, "versions", version)
     os.makedirs(vdir, exist_ok=True)
+    base_ver = version.split("-")[0]
+    jdata = {"id": version, "libraries": [{"name": loader_marker}]}
+    if base_ver and base_ver[0].isdigit():
+        jdata["inheritsFrom"] = base_ver
     with open(os.path.join(vdir, version + ".json"), "w", encoding="utf-8") as f:
-        f.write(json.dumps({"id": version,
-                            "libraries": [{"name": loader_marker}]}))
+        f.write(json.dumps(jdata))
     mods = mods or []
     if mods:
         os.makedirs(os.path.join(vdir, "mods"), exist_ok=True)
@@ -49,8 +52,13 @@ def make_client(mc_root, version, loader_marker, mods=None, extra_dirs=None, ext
             f.write("fake file")
 
 
-def run_cli(args):
-    return subprocess.run([VENV_PY, os.path.join(ROOT, "mod_migrator.py"), "--cli", "--yes"] + args,
+def run_cli(args, *, use_yes=True, stdin_text=None):
+    cmd = [VENV_PY, os.path.join(ROOT, "mod_migrator.py"), "--cli"]
+    if use_yes:
+        cmd.append("--yes")
+    cmd += args
+    return subprocess.run(cmd,
+                          input=stdin_text,
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
                           cwd=ROOT, timeout=600)
 
@@ -64,13 +72,27 @@ def main():
 
     make_client(src_mc, "1.20.1-fabric", "net.fabricmc:fabric-loader:0.15.10",
                 mods=[
-                    ("sodium_extra_fake.jar", {"id": "sodium-extra", "name": "Sodium Extra", "version": "0.0.1"}),
-                    ("jade_fake.jar", {"id": "jade", "name": "Jade", "version": "0.0.1"}),
+                    ("sodium_extra_fake.jar", {
+                        "id": "sodium-extra", "name": "Sodium Extra", "version": "0.0.1",
+                        "contact": {"sources": "https://github.com/FlashyReese/sodium-extra-fabric"},
+                    }),
+                    ("jade_fake.jar", {
+                        "id": "jade", "name": "Jade", "version": "0.0.1",
+                        "contact": {"sources": "https://github.com/Snownee/Jade"},
+                    }),
                     ("gca_wrapper_fake.jar",
                      {"id": "gca_wrapper", "name": "gugle-carpet-addition-Wrapper", "version": "1.0.6"},
-                     {"id": "gca", "name": "gugle-carpet-addition", "version": "2.12.6"}),
+                     {"id": "gca", "name": "gugle-carpet-addition", "version": "2.12.6",
+                      "contact": {"sources": "https://github.com/Gu-ZT/gugle-carpet-addition"}}),
                     ("my_private_mod.jar", {"id": "my_private_mod", "name": "My Private Mod", "version": "0.0.1"}),
-                    ("sodium_fake.jar", {"id": "sodium", "name": "Sodium", "version": "0.0.1"}),
+                    ("sodium_fake.jar", {
+                        "id": "sodium", "name": "Sodium", "version": "0.0.1",
+                        "contact": {"sources": "https://github.com/CaffeineMC/sodium"},
+                    }),
+                    ("sodium_fake_dup.jar", {
+                        "id": "sodium", "name": "Sodium", "version": "0.0.2",
+                        "contact": {"sources": "https://github.com/CaffeineMC/sodium"},
+                    }),
                     ("appleskin_cn.jar", {"id": "appleskin_cn", "name": "苹果皮", "version": "0.0.1"}),
                 ],
                 extra_dirs=["config", "journeymap"],
@@ -93,7 +115,9 @@ def main():
             "--target-loader", "fabric",
             "--migrate", "config,options,saves,stray,optional"]
     try:
-        res = run_cli(args)
+        # Interactive approval (no --yes): corroborated mods auto-migrate in Pass 1,
+        # while appleskin_cn.jar (mcmod.cn identity_uncertain) is approved via Pass-2 stdin "all".
+        res = run_cli(args, use_yes=False, stdin_text="all\n")
     except subprocess.TimeoutExpired:
         print("✗ 迁移超时（10 分钟）")
         shutil.rmtree(tmp, ignore_errors=True)
@@ -150,7 +174,7 @@ def main():
         print("  · 跳过最新版本断言: %s" % e)
 
     check("my_private_mod" in out and "手动处理" in out, "私有模组进入手动清单")
-    check("重复项目合并 1 个" in out and "sodium_fake.jar" in out,
+    check("重复项目合并 1 个" in out and ("sodium_fake_dup.jar" in out or "sodium_fake.jar" in out),
           "重复项目独立统计，不进『跳过』清单")
     check("合并重复" in out, "重复项日志标记为『合并重复』而非跳过")
     check("依赖图统计" in out, "下载时即时构建依赖图并统计")
@@ -185,7 +209,10 @@ def test_server(tmp):
         os.makedirs(os.path.join(d, "mods"), exist_ok=True)
     # 源服务端
     with zipfile.ZipFile(os.path.join(src, "mods", "sodium_extra_server.jar"), "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("fabric.mod.json", json.dumps({"id": "sodium-extra", "name": "Sodium Extra"}))
+        z.writestr("fabric.mod.json", json.dumps({
+            "id": "sodium-extra", "name": "Sodium Extra",
+            "contact": {"sources": "https://github.com/FlashyReese/sodium-extra-fabric"},
+        }))
     os.makedirs(os.path.join(src, "config"), exist_ok=True)
     open(os.path.join(src, "config", "server.toml"), "w").write("x")
     os.makedirs(os.path.join(src, "world", "worldA"), exist_ok=True)
@@ -244,7 +271,10 @@ def test_server_overwrite(tmp):
     srv = os.path.join(tmp, "ov_srv")
     os.makedirs(os.path.join(srv, "mods"), exist_ok=True)
     with zipfile.ZipFile(os.path.join(srv, "mods", "sodium_extra_old.jar"), "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("fabric.mod.json", json.dumps({"id": "sodium-extra", "name": "Sodium Extra"}))
+        z.writestr("fabric.mod.json", json.dumps({
+            "id": "sodium-extra", "name": "Sodium Extra",
+            "contact": {"sources": "https://github.com/FlashyReese/sodium-extra-fabric"},
+        }))
     os.makedirs(os.path.join(srv, "config"), exist_ok=True)
     open(os.path.join(srv, "config", "keep.toml"), "w").write("original")
     os.makedirs(os.path.join(srv, "world", "worldA"), exist_ok=True)
@@ -384,7 +414,10 @@ def test_version_dir(tmp):
     src_mc = os.path.join(tmp, "vd_src")
     dst_mc = os.path.join(tmp, "vd_dst")
     make_client(src_mc, "1.20.1-fabric", "net.fabricmc:fabric-loader:0.15.10",
-                mods=[("sodium_extra_fake.jar", {"id": "sodium-extra", "name": "Sodium Extra"})])
+                mods=[("sodium_extra_fake.jar", {
+                    "id": "sodium-extra", "name": "Sodium Extra",
+                    "contact": {"sources": "https://github.com/FlashyReese/sodium-extra-fabric"},
+                })])
     make_client(dst_mc, "1.20.1-fabric", "net.fabricmc:fabric-loader:0.15.10")
     src_vdir = os.path.join(src_mc, "versions", "1.20.1-fabric")
     dst_vdir = os.path.join(dst_mc, "versions", "1.20.1-fabric")

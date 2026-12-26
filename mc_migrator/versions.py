@@ -56,12 +56,10 @@ def base_mc_version(name, known_ids=None):
 def detect_target_mc(root, version):
     if not version:
         return ""
-    vname = version
-    vj = os.path.join(root, "versions", version, version + ".json")
-    if os.path.exists(vj):
-        try:
-            with open(vj, "r", encoding="utf-8", errors="ignore") as f:
-                vname = json.load(f).get("id") or version
-        except (ValueError, OSError):
-            pass
-    return base_mc_version(vname)
+    from .clients import FieldStatus, inspect_client_instance
+    profile = inspect_client_instance(root, version)
+    if profile.mc_confirmed:
+        return profile.mc_version or ""
+    if profile.mc_status == FieldStatus.CONFLICT:
+        return ""
+    return profile.mc_hint or ""

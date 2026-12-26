@@ -44,7 +44,11 @@
 :: 什么都不带时按提示交互（版本列表自动从 Mojang 拉取，客户端目标自动读取版本）
 ```
 
-参数：`--yes` 全部自动确认；`--skip-deps` 不装依赖；`--skip-data` 不迁数据；`--migrate a,b,c` 指定迁移类别（`config,options,saves,stray,optional,server`）；`--overwrite` 服务端覆盖模式。
+参数：
+- `--yes`：无人值守模式；仅自动确认已确认身份的受限小版本兼容候选，**不**自动批准 Fork/身份不明/未知兼容候选，且默认暂缓 >5GB 大目录；
+- `--migrate-big-folders`：显式授权自动迁移超过 5GB 的大目录；
+- `--target-version ""` / `--src-version ""`：显式选择非版本隔离共享根目录（未传该参数时在非交互模式下报错而非阻塞）；
+- `--skip-deps` 不装依赖；`--skip-data` 不迁数据；`--migrate a,b,c` 指定迁移类别（`config,options,saves,stray,optional,server`）；`--overwrite` 服务端覆盖模式；`--github-probe-limit N` 限制单个 GitHub Release 最多探测的候选 JAR 数量（默认 3）。
 
 ## 匹配策略（置信度）
 
