@@ -1,3 +1,4 @@
+from enum import Enum
 import html
 import os
 import queue
@@ -5,6 +6,9 @@ import re
 import sys
 import threading
 import time
+
+from .cancellation import CancellationToken, ensure_cancel_token
+from .core import redact_secrets
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -15,6 +19,15 @@ except Exception:
     raise ImportError("PySide6 is not available")
 
 CONFIRM_TIMEOUT_MS = 60000
+
+
+class TaskState(str, Enum):
+    IDLE = "idle"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+    COMPLETED = "completed"
+    FAILED = "failed"
 
 
 class VersionFetcher(QtCore.QObject):
@@ -29,38 +42,159 @@ class VersionFetcher(QtCore.QObject):
         self.done.emit(releases, all_ids)
 
 
+class BatchApprovalDialog(QtWidgets.QDialog):
+    """Centralized Pass-2 batch approval dialog for fork / version-mismatch / uncertain candidates."""
+
+    _CAT_LABEL = {
+        "fork": "Fork 模组",
+        "version_mismatch": "版本不完全匹配",
+        "identity_uncertain": "身份待确认",
+        "compatibility_unknown": "兼容性未知",
+    }
+
+    def __init__(self, pending_items, warning_text, parent=None, on_stop=None):
+        super().__init__(parent)
+        self._items = list(pending_items)
+        self._on_stop = on_stop
+        self.stop_requested = False
+        self.setWindowTitle("集中审批待确认模组")
+        self.resize(680, 440)
+        layout = QtWidgets.QVBoxLayout(self)
+
+        warn_lbl = QtWidgets.QLabel(warning_text)
+        warn_lbl.setWordWrap(True)
+        warn_lbl.setStyleSheet(
+            "background:#fff7ed;border:1px solid #f59e0b;color:#9a3412;"
+            "padding:10px;border-radius:6px;font-weight:bold;"
+        )
+        layout.addWidget(warn_lbl)
+
+        info_lbl = QtWidgets.QLabel(
+            "首轮自动迁移已完成。请勾选需要批准安装的具体候选（未勾选项目将保留在未处理列表）："
+        )
+        info_lbl.setWordWrap(True)
+        layout.addWidget(info_lbl)
+
+        self.list_widget = QtWidgets.QListWidget()
+        for item in self._items:
+            cat_label = self._CAT_LABEL.get(item.category, item.category)
+            name = item.local_mod.meta.get("name") or item.local_mod.meta.get("id") or item.source_filename
+            text = "[%s] %s (%s)\n    候选: %s -> %s\n    原因: %s" % (
+                cat_label, name, item.source_filename,
+                item.identity.canonical_key, item.artifact.filename, item.reason,
+            )
+            lw_item = QtWidgets.QListWidgetItem(text)
+            lw_item.setFlags(lw_item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            # All risk candidates default to UNCHECKED so the user actively selects what to install
+            lw_item.setCheckState(QtCore.Qt.CheckState.Unchecked)
+            self.list_widget.addItem(lw_item)
+        layout.addWidget(self.list_widget, 1)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        self.select_all_btn = QtWidgets.QPushButton("全选")
+        self.select_all_btn.clicked.connect(lambda: self._set_all(QtCore.Qt.CheckState.Checked))
+        self.select_none_btn = QtWidgets.QPushButton("全不选")
+        self.select_none_btn.clicked.connect(lambda: self._set_all(QtCore.Qt.CheckState.Unchecked))
+        self.approve_btn = QtWidgets.QPushButton("批量批准并安装所选")
+        self.approve_btn.setDefault(True)
+        self.approve_btn.clicked.connect(self.accept)
+        self.defer_btn = QtWidgets.QPushButton("全部暂缓")
+        self.defer_btn.clicked.connect(self.reject)
+        self.stop_task_btn = QtWidgets.QPushButton("停止迁移")
+        self.stop_task_btn.setStyleSheet("color:#b91c1c;")
+        self.stop_task_btn.clicked.connect(self._request_stop)
+        btn_row.addWidget(self.select_all_btn)
+        btn_row.addWidget(self.select_none_btn)
+        btn_row.addWidget(self.stop_task_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.approve_btn)
+        btn_row.addWidget(self.defer_btn)
+        layout.addLayout(btn_row)
+
+    def _request_stop(self):
+        self.stop_requested = True
+        if self._on_stop is not None:
+            self._on_stop()
+        self.reject()
+
+    def _set_all(self, state):
+        for i in range(self.list_widget.count()):
+            self.list_widget.item(i).setCheckState(state)
+
+    def selected_items(self):
+        out = []
+        for i, item in enumerate(self._items):
+            if self.list_widget.item(i).checkState() == QtCore.Qt.CheckState.Checked:
+                out.append(item)
+        return out
+
+
 class MigrateWorker:
 
     def __init__(self, params, cfg):
         from .core import Logger
-        self.params = params
+        self.params = dict(params)
         self.cfg = cfg
+        self.cancel_token = ensure_cancel_token(
+            self.params.get("cancel_token")
+            or self.params.get("stop_event")
+            or getattr(cfg, "cancel_token", None)
+        )
+        self.params["cancel_token"] = self.cancel_token
+        self.params["stop_event"] = self.cancel_token.event
+        self.cfg.cancel_token = self.cancel_token
         self.msg_queue = queue.Queue()
         self._ans_event = threading.Event()
-        self._answer = True
+        self._answer = False
         self._conf_event = threading.Event()
         self._conf_answer = "skip"
+        self._batch_event = threading.Event()
+        self._batch_answer = []
         self.cfg.log = Logger(self.log_sink)
         self.cfg.confirm = self.confirm_sync
         self.cfg.on_conflicts = self.conflicts_sync
+        self.cfg.approve_batch = None if cfg.auto_yes else self.approve_batch_sync
 
     def log_sink(self, msg, level="info"):
         self.msg_queue.put(("log", level, msg))
 
     def confirm_sync(self, prompt):
-        self.msg_queue.put(("confirm", prompt))
+        if self.cancel_token.is_cancelled():
+            return False
         self._ans_event.clear()
-        self._ans_event.wait(timeout=None)
-        return self._answer
+        self.msg_queue.put(("confirm", prompt))
+        if not self.cancel_token.wait_event(self._ans_event):
+            return False
+        return bool(self._answer) and not self.cancel_token.is_cancelled()
 
     def set_answer(self, val):
-        self._answer = val
+        self._answer = bool(val)
         self._ans_event.set()
 
+    def approve_batch_sync(self, pending_items, warning):
+        if self.cancel_token.is_cancelled():
+            return []
+        self._batch_event.clear()
+        self.msg_queue.put(("approve_batch", pending_items, warning))
+        if not self.cancel_token.wait_event(self._batch_event):
+            return []
+        if self.cancel_token.is_cancelled():
+            return []
+        return list(self._batch_answer)
+
+    def set_batch_answer(self, chosen):
+        self._batch_answer = list(chosen or [])
+        self._batch_event.set()
+
     def conflicts_sync(self, conflicts):
-        self.msg_queue.put(("conflicts", conflicts))
+        if self.cancel_token.is_cancelled():
+            return "skip"
         self._conf_event.clear()
-        self._conf_event.wait(timeout=None)
+        self.msg_queue.put(("conflicts", conflicts))
+        if not self.cancel_token.wait_event(self._conf_event):
+            return "skip"
+        if self.cancel_token.is_cancelled():
+            return "skip"
         return self._conf_answer
 
     def set_conflict_answer(self, val):
@@ -74,17 +208,24 @@ class MigrateWorker:
             self.msg_queue.put(("done", {"report": report, "same": same_client,
                                          "src_desc": src_desc, "dst_desc": dst_desc}))
         except Exception as e:
-            self.msg_queue.put(("fail", str(e)))
+            self.msg_queue.put(("fail", redact_secrets(str(e)), getattr(e, "partial_report", None)))
 
 
 class MainWindow(QtWidgets.QWidget):
     _log_signal = QtCore.Signal(str, str)
+    _cancel_dialog_signal = QtCore.Signal()
 
     def __init__(self):
         super().__init__()
         self.worker = None
         self._worker_thread = None
         self._vf_thread = None
+        self.task_state = TaskState.IDLE
+        self.cancel_token = None
+        self.stop_event = None
+        self._active_dialog = None
+        self._close_after_stop = False
+        self._cancel_dialog_signal.connect(self._close_active_dialog_on_cancel)
         self._vf = None
         self._src_versions = []
         self._target_versions = []
@@ -169,13 +310,18 @@ class MainWindow(QtWidgets.QWidget):
         self.dst_client_widget.hide()
 
         self.loader_combo = QtWidgets.QComboBox()
+        self.loader_combo.setPlaceholderText("请选择目标加载器")
         for l in LOADERS:
             self.loader_combo.addItem(LOADER_LABEL[l], l)
         self.mc_combo = QtWidgets.QComboBox()
         self.mc_combo.setEditable(True)
         self.mc_combo.setMinimumWidth(140)
+        if self.mc_combo.lineEdit():
+            self.mc_combo.lineEdit().setPlaceholderText("请选择或输入目标 MC 版本")
         self.show_all_chk = QtWidgets.QCheckBox("显示所有版本")
         self.mc_status_label = QtWidgets.QLabel("正在拉取版本列表...")
+        self.dst_env_label = QtWidgets.QLabel("")
+        self.dst_env_label.setWordWrap(True)
 
         dst_grid.addWidget(QtWidgets.QLabel("目录"), 0, 0)
         dst_grid.addWidget(self.dst_root_edit, 0, 1)
@@ -188,7 +334,8 @@ class MainWindow(QtWidgets.QWidget):
         dst_grid.addWidget(QtWidgets.QLabel("目标 MC 版本"), 3, 0)
         dst_grid.addWidget(self.mc_combo, 3, 1)
         dst_grid.addWidget(self.show_all_chk, 3, 2)
-        dst_grid.addWidget(self.mc_status_label, 4, 1)
+        dst_grid.addWidget(self.mc_status_label, 4, 1, 1, 2)
+        dst_grid.addWidget(self.dst_env_label, 5, 1, 1, 2)
         dst_grid.setColumnStretch(1, 1)
         root.addWidget(dst_box)
 
@@ -226,6 +373,13 @@ class MainWindow(QtWidgets.QWidget):
         self.analysis_spin.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
         self.analysis_spin.setToolTip("并发分析线程数")
+        self.gh_probe_spin = QtWidgets.QSpinBox()
+        self.gh_probe_spin.setRange(1, 20)
+        self.gh_probe_spin.setValue(3)
+        self.gh_probe_spin.setMinimumWidth(72)
+        self.gh_probe_spin.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.gh_probe_spin.setToolTip("GitHub 单个 Release 最多下载解包验证的候选 JAR 数量（默认 3）")
         self.failures_chk = QtWidgets.QCheckBox("完成后列出详情")
         self.failures_chk.setChecked(True)
         self.ignore_fork_chk = QtWidgets.QCheckBox("忽略Fork版模组")
@@ -239,6 +393,11 @@ class MainWindow(QtWidgets.QWidget):
         ab.setContentsMargins(0, 0, 0, 0)
         ab.addWidget(QtWidgets.QLabel("分析线程"))
         ab.addWidget(self.analysis_spin)
+        self.gh_probe_box = QtWidgets.QWidget()
+        gb = QtWidgets.QHBoxLayout(self.gh_probe_box)
+        gb.setContentsMargins(0, 0, 0, 0)
+        gb.addWidget(QtWidgets.QLabel("GH探测上限"))
+        gb.addWidget(self.gh_probe_spin)
         self.ck_row = QtWidgets.QWidget()
         ck = QtWidgets.QHBoxLayout(self.ck_row)
         ck.setContentsMargins(0, 0, 0, 0)
@@ -249,6 +408,7 @@ class MainWindow(QtWidgets.QWidget):
         ck.addStretch(1)
         opt.addWidget(self.threads_box, 0, 3)
         opt.addWidget(self.analysis_box, 1, 3)
+        opt.addWidget(self.gh_probe_box, 0, 4)
         opt.addWidget(self.ck_row, 2, 2, 1, 4)
         opt.setColumnStretch(3, 1)
         root.addWidget(opt_box)
@@ -326,7 +486,7 @@ class MainWindow(QtWidgets.QWidget):
             self.dst_browse_btn.setEnabled(True)
             for ck in self.data_checks.values():
                 ck.setEnabled(True)
-        self._auto_set_mc_version()
+        self._apply_target_profile()
 
     def _on_dst_overwrite_changed(self):
         ov = self.overwrite_inplace_radio.isChecked()
@@ -339,14 +499,15 @@ class MainWindow(QtWidgets.QWidget):
             self.dst_root_edit.setText(self.src_root_edit.text().strip())
 
     def _auto_loader_default(self, ldr):
-        if ldr and not self._loader_touched:
+        # Only set default loader when target loader_combo is editable (not locked by a confirmed target instance)
+        if ldr and not self._loader_touched and self.loader_combo.isEnabled():
             i = self.loader_combo.findData(ldr)
             if i >= 0:
                 self.loader_combo.setCurrentIndex(i)
 
     def _refresh_src_versions(self):
-        from .clients import (is_server_root, list_clients, resolve_version_dir,
-                              sniff_server_loader)
+        from .clients import (is_server_root, list_client_profiles,
+                              resolve_version_dir, sniff_server_loader)
         from .core import LOADER_LABEL
         root = self.src_root_edit.text().strip()
         if self._mode != "s2s" and os.path.isdir(root):
@@ -356,7 +517,7 @@ class MainWindow(QtWidgets.QWidget):
                 mc_root, version = vd
                 if self.src_root_edit.text().strip() != mc_root:
                     self.src_root_edit.setText(mc_root)
-                self._select_version(self.src_version_combo, self._src_versions, version, offset=1)
+                self._select_profile_by_name(self.src_version_combo, version)
                 return
         if os.path.isdir(root) and is_server_root(root) and not self.s2s_radio.isChecked():
             self.s2s_radio.setChecked(True)
@@ -366,24 +527,24 @@ class MainWindow(QtWidgets.QWidget):
         if self._mode == "s2s":
             self._src_versions = []
             self.src_version_combo.setEnabled(False)
-            self.src_version_combo.addItem("(服务端根目录，mods 直接在根目录)")
+            self.src_version_combo.addItem("(服务端根目录，mods 直接在根目录)", None)
             ldr = sniff_server_loader(root)
             self.src_ver_label.setText("加载器: %s" % (LOADER_LABEL[ldr] if ldr else "未识别（请手动选择加载器）"))
             self._auto_loader_default(ldr)
         else:
             self.src_version_combo.setEnabled(True)
-            self._src_versions = list_clients(root) if os.path.isdir(root) else []
-            self.src_version_combo.addItem("非版本隔离")
-            for name, loader in self._src_versions:
-                tag = "  [%s]" % LOADER_LABEL[loader] if loader else ""
-                self.src_version_combo.addItem(name + tag)
+            known = self._mc_all or self._mc_releases or None
+            profiles = list_client_profiles(root, known_mc_ids=known) if os.path.isdir(root) else []
+            self._src_versions = [(p.display_name, p.loader if p.loader_confirmed else None) for p in profiles]
+            self.src_version_combo.addItem("非版本隔离", None)
+            for p in profiles:
+                self.src_version_combo.addItem(p.combo_label(), p)
             self._on_src_version_changed()
         self.src_version_combo.blockSignals(False)
 
     def _refresh_dst_versions(self):
-        from .clients import (is_server_root, list_clients, resolve_version_dir,
-                              sniff_server_loader)
-        from .core import LOADER_LABEL
+        from .clients import (is_server_root, list_client_profiles,
+                              resolve_version_dir, sniff_server_loader)
         root = self.dst_root_edit.text().strip()
         if self._mode != "s2s" and os.path.isdir(root):
             vd = resolve_version_dir(root)
@@ -392,8 +553,8 @@ class MainWindow(QtWidgets.QWidget):
                 mc_root, version = vd
                 if self.dst_root_edit.text().strip() != mc_root:
                     self.dst_root_edit.setText(mc_root)
-                self._select_version(self.dst_version_combo, self._target_versions, version, offset=1)
-                self._auto_set_mc_version()
+                self._select_profile_by_name(self.dst_version_combo, version)
+                self._apply_target_profile()
                 return
         if os.path.isdir(root) and is_server_root(root) and not self.s2s_radio.isChecked():
             self.s2s_radio.setChecked(True)
@@ -403,38 +564,43 @@ class MainWindow(QtWidgets.QWidget):
         if self._mode == "s2s":
             self._target_versions = []
             self.dst_version_combo.setEnabled(False)
-            self.dst_version_combo.addItem("(服务端根目录，无版本)")
+            self.dst_version_combo.addItem("(服务端根目录，无版本)", None)
             self._auto_loader_default(sniff_server_loader(root))
         else:
             self.dst_version_combo.setEnabled(True)
-            self._target_versions = list_clients(root) if os.path.isdir(root) else []
-            self.dst_version_combo.addItem("非版本隔离")
-            for name, loader in self._target_versions:
-                tag = "  [%s]" % LOADER_LABEL[loader] if loader else ""
-                self.dst_version_combo.addItem(name + tag)
+            known = self._mc_all or self._mc_releases or None
+            profiles = list_client_profiles(root, known_mc_ids=known) if os.path.isdir(root) else []
+            self._target_versions = [(p.display_name, p.loader if p.loader_confirmed else None) for p in profiles]
+            non_iso_label = "非版本隔离" if profiles else "空白目录（仅下载模组到 mods/）"
+            self.dst_version_combo.addItem(non_iso_label, None)
+            for p in profiles:
+                self.dst_version_combo.addItem(p.combo_label(), p)
         self.dst_version_combo.blockSignals(False)
-        self._auto_set_mc_version()
+        self._apply_target_profile()
 
     @staticmethod
-    def _select_version(combo, versions, version, offset=0):
-        for i, (name, _loader) in enumerate(versions):
-            if name == version:
-                combo.setCurrentIndex(i + offset)
+    def _select_profile_by_name(combo, version_name):
+        for i in range(combo.count()):
+            data = combo.itemData(i)
+            if data is not None and getattr(data, "display_name", None) == version_name:
+                combo.setCurrentIndex(i)
                 return True
         return False
 
     def _on_src_version_changed(self):
-        from .core import LOADER_LABEL
-        idx = self.src_version_combo.currentIndex()
-        if idx > 0 and idx - 1 < len(self._src_versions):
-            loader = self._src_versions[idx - 1][1]
-            self.src_ver_label.setText("加载器: %s" % (LOADER_LABEL[loader] if loader else "未识别"))
-            self._auto_loader_default(loader)
+        profile = self.src_version_combo.currentData()
+        if profile is not None:
+            parts = ["加载器: %s" % profile.loader_display()]
+            if profile.mc_confirmed:
+                parts.append("MC %s" % profile.mc_version)
+            self.src_ver_label.setText("  |  ".join(parts))
+            if profile.loader_confirmed:
+                self._auto_loader_default(profile.loader)
         else:
             self.src_ver_label.setText("加载器: -")
 
     def _on_dst_version_changed(self):
-        self._auto_set_mc_version()
+        self._apply_target_profile()
 
     def _start_version_fetch(self):
         self._vf = VersionFetcher()
@@ -450,7 +616,7 @@ class MainWindow(QtWidgets.QWidget):
         self.mc_status_label.setText(
             "已拉取 %d 个正式版（勾选『显示所有版本』版本列表中显示快照版本）" % len(releases)
             if releases else "版本列表拉取失败，可手动输入版本号")
-        self._auto_set_mc_version()
+        self._apply_target_profile()
 
     def _fill_mc_combo(self):
         ids = self._mc_all if self.show_all_chk.isChecked() else self._mc_releases
@@ -466,35 +632,160 @@ class MainWindow(QtWidgets.QWidget):
                 self.mc_combo.setEditText(cur)
         self.mc_combo.blockSignals(False)
 
-    def _auto_set_mc_version(self):
-        if self._mode != "c2c":
-            return
-        t_idx = self.dst_version_combo.currentIndex()
-        if not (0 <= t_idx < len(self._target_versions)):
-            return
-        from .versions import base_mc_version
-        name = self._target_versions[t_idx][0]
-        base = base_mc_version(name, self._mc_releases or self._mc_all or [])
-        if not base:
-            return
+    def _set_mc_combo_value(self, val):
         self.mc_combo.blockSignals(True)
-        i = self.mc_combo.findText(base)
-        if i >= 0:
-            self.mc_combo.setCurrentIndex(i)
+        if not val:
+            self.mc_combo.setCurrentIndex(-1)
+            self.mc_combo.setEditText("")
         else:
-            self.mc_combo.setEditText(base)
+            i = self.mc_combo.findText(val)
+            if i >= 0:
+                self.mc_combo.setCurrentIndex(i)
+            else:
+                self.mc_combo.setEditText(val)
         self.mc_combo.blockSignals(False)
 
+    def _apply_target_profile(self):
+        """
+        Bind target loader & MC controls strictly to the selected target ClientProfile (if any).
+        - Confirmed fields: auto-filled and locked read-only (no residual state from previous instance).
+        - Unknown fields: cleared and unlocked for manual completion.
+        - Vanilla or conflicting reliable evidence: both locked and clearly warned (migration blocked).
+        - Blank dir / non-isolated shared root / S2S: unlocked for manual selection with clear status.
+        """
+        from .clients import inspect_client_instance
+        if self._mode != "c2c":
+            self.loader_combo.setEnabled(True)
+            self.mc_combo.setEnabled(True)
+            self.show_all_chk.setEnabled(True)
+            self.dst_env_label.setStyleSheet("color:#475569;font-size:12px;")
+            self.dst_env_label.setText("服务端模式：请手动确认目标加载器与目标 MC 版本")
+            return
+
+        selected = self.dst_version_combo.currentData()
+        if selected is None:
+            # Blank directory OR shared non-isolated .minecraft root
+            self.loader_combo.setEnabled(True)
+            self.mc_combo.setEnabled(True)
+            self.show_all_chk.setEnabled(True)
+            if self.loader_combo.currentIndex() < 0:
+                self.loader_combo.setCurrentIndex(0)
+            if not self.mc_combo.currentText().strip() and self.mc_combo.count() > 0:
+                self.mc_combo.setCurrentIndex(0)
+            if self._target_versions:
+                self.dst_env_label.setStyleSheet("color:#b45309;font-size:12px;")
+                self.dst_env_label.setText(
+                    "非版本隔离模式：模组将写入共享根目录 mods/，本配置不代表全部实例的唯一运行环境，请手动确认目标版本与加载器"
+                )
+            else:
+                self.dst_env_label.setStyleSheet("color:#0b5cad;font-size:12px;")
+                self.dst_env_label.setText(
+                    "空白目录下载模式：将按您指定的 MC 版本与加载器下载模组至目标目录 mods/（不修改游戏核心）"
+                )
+            return
+
+        # Re-inspect on every switch so external file changes or fresh Mojang version list are reflected
+        t_root = self.dst_root_edit.text().strip().strip('"')
+        known = self._mc_all or self._mc_releases or None
+        t_force = bool(self._dst_vdir and selected.display_name == self._dst_vdir[1]
+                       and t_root == self._dst_vdir[0].strip().strip('"'))
+        profile = inspect_client_instance(
+            t_root, selected.display_name, force_isolated=t_force, known_mc_ids=known)
+        idx = self.dst_version_combo.currentIndex()
+        if idx >= 0:
+            self.dst_version_combo.setItemData(idx, profile)
+
+        # Reset residual manual touch flag on instance switch
+        self._loader_touched = False
+
+        # Case 1: Reliable metadata conflict -> lock both & block migration
+        if profile.has_conflict:
+            self._set_mc_combo_value(profile.mc_version or "")
+            self.loader_combo.blockSignals(True)
+            self.loader_combo.setCurrentIndex(-1)
+            self.loader_combo.blockSignals(False)
+            self.mc_combo.setEnabled(False)
+            self.show_all_chk.setEnabled(False)
+            self.loader_combo.setEnabled(False)
+            self.dst_env_label.setStyleSheet("color:#b91c1c;font-weight:bold;font-size:12px;")
+            self.dst_env_label.setText(
+                "已阻止迁移 — 实例可靠元数据存在冲突：%s" % "；".join(profile.conflicts)
+            )
+            return
+
+        # Case 2: Confirmed pure Vanilla -> lock both & block migration
+        if profile.is_vanilla:
+            self._set_mc_combo_value(profile.mc_version or "")
+            self.loader_combo.blockSignals(True)
+            self.loader_combo.setCurrentIndex(-1)
+            self.loader_combo.blockSignals(False)
+            self.mc_combo.setEnabled(False)
+            self.show_all_chk.setEnabled(False)
+            self.loader_combo.setEnabled(False)
+            self.dst_env_label.setStyleSheet("color:#b91c1c;font-weight:bold;font-size:12px;")
+            self.dst_env_label.setText(
+                "已阻止迁移 — 目标实例为纯原版 Minecraft %s（未安装模组加载器），请先在启动器安装加载器或改选空白目录"
+                % (profile.mc_version or "")
+            )
+            return
+
+        # Case 3: Normal / partially recognized instance -> lock confirmed fields, unlock ONLY unknown fields
+        if profile.mc_confirmed:
+            self._set_mc_combo_value(profile.mc_version)
+            self.mc_combo.setEnabled(False)
+            self.show_all_chk.setEnabled(False)
+        else:
+            # Clear residual value from previous instance so user explicitly supplies unknown MC version!
+            self._set_mc_combo_value("")
+            self.mc_combo.setEnabled(True)
+            self.show_all_chk.setEnabled(True)
+
+        self.loader_combo.blockSignals(True)
+        if profile.loader_confirmed:
+            li = self.loader_combo.findData(profile.loader)
+            self.loader_combo.setCurrentIndex(li)
+            self.loader_combo.setEnabled(False)
+        else:
+            # Clear residual loader from previous instance so user explicitly selects unknown loader!
+            self.loader_combo.setCurrentIndex(-1)
+            self.loader_combo.setEnabled(True)
+        self.loader_combo.blockSignals(False)
+
+        info_parts = []
+        if profile.mc_confirmed:
+            info_parts.append("MC %s（已锁定，来源：%s）" % (profile.mc_version, profile.mc_source))
+        else:
+            hint_txt = ("，弱线索：%s" % profile.mc_hint) if profile.mc_hint else ""
+            info_parts.append("MC 版本未知（请手动补充%s）" % hint_txt)
+        if profile.loader_confirmed:
+            info_parts.append("%s（已锁定，来源：%s）" % (profile.loader_display(), profile.loader_source))
+        else:
+            info_parts.append("加载器未知（请手动补充）")
+
+        if profile.mc_confirmed and profile.loader_confirmed and not profile.warnings:
+            self.dst_env_label.setStyleSheet("color:#166534;font-size:12px;")
+        else:
+            self.dst_env_label.setStyleSheet("color:#b45309;font-size:12px;")
+        msg = "目标实例识别：" + " | ".join(info_parts)
+        if profile.warnings:
+            msg += "\n提示：" + "；".join(profile.warnings[:2])
+        self.dst_env_label.setText(msg)
+
+    def _auto_set_mc_version(self):
+        """Backward-compatible alias delegating to unified `_apply_target_profile()`."""
+        self._apply_target_profile()
+
     def _start(self):
+        from .clients import TargetConfigError, resolve_target_environment
         mc_root = self.src_root_edit.text().strip().strip('"')
         if not os.path.isdir(mc_root):
             QtWidgets.QMessageBox.warning(self, "错误", "源目录不存在:\n" + mc_root)
             return
         if self._mode == "c2c":
-            idx = self.src_version_combo.currentIndex()
-            if idx > 0 and idx - 1 < len(self._src_versions):
-                src_version = self._src_versions[idx - 1][0]
-            elif idx == 0:
+            src_data = self.src_version_combo.currentData()
+            if src_data is not None:
+                src_version = src_data.display_name
+            elif self.src_version_combo.currentIndex() == 0:
                 src_version = None
             else:
                 QtWidgets.QMessageBox.warning(self, "错误", "请先在源游戏目录下选择客户端版本")
@@ -503,8 +794,8 @@ class MainWindow(QtWidgets.QWidget):
             if not os.path.isdir(t_root):
                 QtWidgets.QMessageBox.warning(self, "错误", "目标目录不存在:\n" + t_root)
                 return
-            t_idx = self.dst_version_combo.currentIndex()
-            t_version = self._target_versions[t_idx - 1][0] if t_idx > 0 else None
+            dst_data = self.dst_version_combo.currentData()
+            t_version = dst_data.display_name if dst_data is not None else None
         else:
             src_version = None
             if self._overwrite_mode:
@@ -524,21 +815,45 @@ class MainWindow(QtWidgets.QWidget):
                        and t_root == self._dst_vdir[0].strip().strip('"'))
 
         t_loader = self.loader_combo.currentData()
-        t_mc = self.mc_combo.currentText().strip().split("-")[0].strip()
-        if not re.match(r"^\d+\.\d+", t_mc):
-            QtWidgets.QMessageBox.warning(
-                self, "错误",
-                "目标 MC 版本无效：%s\n请在下方列表选择" % t_mc)
+        t_mc = self.mc_combo.currentText().strip()
+        try:
+            target_env = resolve_target_environment(
+                t_root, t_version,
+                user_mc=t_mc,
+                user_loader=t_loader,
+                is_server=(self._mode == "s2s"),
+                force_isolated=t_force,
+                known_mc_ids=(self._mc_all or self._mc_releases or None),
+            )
+        except TargetConfigError as e:
+            QtWidgets.QMessageBox.warning(self, "目标环境校验未通过", str(e))
             return
+        t_loader = target_env.loader
+        t_mc = target_env.mc_version
 
         if self._mode == "s2s" and self._overwrite_mode:
             choices = {k: False for k in self.data_checks}
         else:
             choices = {}
             for k, ck in self.data_checks.items():
-                choices[k] = ck.isChecked()
+                # BUG-22: hidden mode-inapplicable options must not take effect
+                if self._mode == "s2s" and k == "options":
+                    choices[k] = False
+                elif self._mode == "c2c" and k == "server":
+                    choices[k] = False
+                else:
+                    choices[k] = ck.isChecked()
+
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._log("上一次迁移任务仍在安全收尾，请稍候完成后再启动新任务", "warn")
+            return
 
         from .migrator import RunConfig
+
+        self.cancel_token = CancellationToken()
+        self.stop_event = self.cancel_token.event
+        self.cancel_token.register_callback(lambda: self._cancel_dialog_signal.emit())
+        self._close_after_stop = False
 
         cfg = RunConfig(
             auto_yes=self.auto_yes_chk.isChecked(),
@@ -550,20 +865,22 @@ class MainWindow(QtWidgets.QWidget):
             analysis_threads=self.analysis_spin.value(),
             print_failures=self.failures_chk.isChecked(),
             ignore_fork=self.ignore_fork_chk.isChecked(),
+            github_probe_limit=self.gh_probe_spin.value(),
+            cancel_token=self.cancel_token,
         )
-        self.stop_event = threading.Event()
         params = {"src_root": mc_root, "src_version": src_version,
                   "target_root": t_root, "target_version": t_version,
                   "src_force_isolated": src_force,
                   "src_is_server": self._mode == "s2s",
                   "target_force_isolated": t_force,
                   "target_loader": t_loader, "target_mc": t_mc,
-                  "stop_event": self.stop_event}
+                  "stop_event": self.stop_event,
+                  "cancel_token": self.cancel_token}
 
         self.worker = MigrateWorker(params, cfg)
         self._worker_thread = threading.Thread(target=self.worker.run,
                                                name="migrate-worker", daemon=True)
-        self._set_running(True)
+        self._set_task_state(TaskState.RUNNING)
         self._last_log_time = time.time()
         self._dumped = False
         self._poll_timer = QtCore.QTimer(self)
@@ -573,14 +890,46 @@ class MainWindow(QtWidgets.QWidget):
         self._worker_thread.start()
 
     def _stop(self):
-        if self.stop_event:
+        if self.task_state not in (TaskState.RUNNING, TaskState.STOPPING):
+            return
+        if self.task_state == TaskState.STOPPING:
+            return
+        self._set_task_state(TaskState.STOPPING)
+        self._log("正在停止……", "warn")
+        if self.cancel_token:
+            self.cancel_token.cancel("用户点击停止")
+        elif self.stop_event:
             self.stop_event.set()
-        self._log("正在停止...")
+        self._close_active_dialog_on_cancel()
+
+    def _close_active_dialog_on_cancel(self):
+        dlg = self._active_dialog
+        if dlg is not None:
+            try:
+                dlg.reject()
+            except Exception:
+                pass
+
+    def _set_task_state(self, state):
+        self.task_state = state
+        if state == TaskState.RUNNING:
+            self.start_btn.setEnabled(False)
+            self.stop_btn.setText("停止")
+            self.stop_btn.setEnabled(True)
+            self.progress.setVisible(True)
+        elif state == TaskState.STOPPING:
+            self.start_btn.setEnabled(False)
+            self.stop_btn.setText("正在停止……")
+            self.stop_btn.setEnabled(False)
+            self.progress.setVisible(True)
+        else:
+            self.start_btn.setEnabled(True)
+            self.stop_btn.setText("停止")
+            self.stop_btn.setEnabled(False)
+            self.progress.setVisible(False)
 
     def _set_running(self, running):
-        self.start_btn.setEnabled(not running)
-        self.stop_btn.setEnabled(running)
-        self.progress.setVisible(running)
+        self._set_task_state(TaskState.RUNNING if running else TaskState.IDLE)
 
     def _log(self, msg, level="info"):
         if threading.current_thread() is threading.main_thread():
@@ -607,6 +956,9 @@ class MainWindow(QtWidgets.QWidget):
                 elif kind == "confirm":
                     (prompt,) = payload
                     self._show_confirm_dialog(prompt)
+                elif kind == "approve_batch":
+                    pending_items, warning = payload
+                    self._show_batch_approval_dialog(pending_items, warning)
                 elif kind == "conflicts":
                     (data,) = payload
                     action = self._show_conflicts_dialog(data)
@@ -618,14 +970,17 @@ class MainWindow(QtWidgets.QWidget):
                     self._on_finished(result)
                     return
                 elif kind == "fail":
-                    (err,) = payload
+                    err = payload[0]
+                    partial = payload[1] if len(payload) > 1 else None
                     self._poll_timer.stop()
-                    self._on_failed(err)
+                    self._on_failed(err, partial=partial)
                     return
         except queue.Empty:
             pass
 
     def _show_conflicts_dialog(self, conflicts):
+        if self.cancel_token and self.cancel_token.is_cancelled():
+            return "skip"
         lines = ["发现依赖-冲突冲突："]
         for item in conflicts[:5]:
             lines.append("%s：被 %s 依赖；与 %s 冲突" % (
@@ -642,77 +997,188 @@ class MainWindow(QtWidgets.QWidget):
         b1 = box.addButton("删除模组及依赖它的模组", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
         b2 = box.addButton("删除冲突的模组", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
         b3 = box.addButton("忽略", QtWidgets.QMessageBox.ButtonRole.RejectRole)
-        box.exec()
+        b_stop = box.addButton("停止迁移", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        self._active_dialog = box
+        try:
+            box.exec()
+        finally:
+            self._active_dialog = None
         clicked = box.clickedButton()
+        if clicked is b_stop:
+            self._stop()
+            return "skip"
+        if self.cancel_token and self.cancel_token.is_cancelled():
+            return "skip"
         if clicked is b1:
             return "delete_c"
         if clicked is b2:
             return "delete_conflicts"
         return "skip"
 
+    def _show_batch_approval_dialog(self, pending_items, warning):
+        if self.cancel_token and self.cancel_token.is_cancelled():
+            if self.worker:
+                self.worker.set_batch_answer([])
+            return
+        dlg = BatchApprovalDialog(pending_items, warning, self, on_stop=self._stop)
+        dlg.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        dlg.raise_()
+        dlg.activateWindow()
+        timer = QtCore.QTimer(dlg)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: (self._render_log("集中审批超时，全部暂缓保留在未处理列表", "warn"),
+                                       dlg.reject()))
+        timer.start(CONFIRM_TIMEOUT_MS)
+        self._active_dialog = dlg
+        try:
+            ret = dlg.exec()
+        finally:
+            timer.stop()
+            self._active_dialog = None
+        cancelled = bool(dlg.stop_requested or (self.cancel_token and self.cancel_token.is_cancelled()))
+        chosen = ([] if cancelled else (dlg.selected_items() if ret == QtWidgets.QDialog.DialogCode.Accepted else []))
+        if self.worker:
+            self.worker.set_batch_answer(chosen)
+
     def _show_confirm_dialog(self, prompt):
+        if self.cancel_token and self.cancel_token.is_cancelled():
+            if self.worker:
+                self.worker.set_answer(False)
+            return
         box = QtWidgets.QMessageBox(
             QtWidgets.QMessageBox.Icon.Question, "确认", prompt,
             QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
             self)
+        b_stop = box.addButton("停止迁移", QtWidgets.QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Yes)
         box.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         box.raise_()
         box.activateWindow()
         timer = QtCore.QTimer(box)
         timer.setSingleShot(True)
-        timer.timeout.connect(lambda: (self._render_log("确认超时，自动按「是」继续", "warn"),
-                                       box.done(QtWidgets.QMessageBox.StandardButton.Yes)))
+        def _on_timeout():
+            if self.cancel_token and self.cancel_token.is_cancelled():
+                box.reject()
+                return
+            self._render_log("确认超时，自动按「是」继续", "warn")
+            box.done(QtWidgets.QMessageBox.StandardButton.Yes)
+        timer.timeout.connect(_on_timeout)
         timer.start(CONFIRM_TIMEOUT_MS)
-        ret = box.exec()
+        self._active_dialog = box
+        try:
+            ret = box.exec()
+        finally:
+            timer.stop()
+            self._active_dialog = None
+        clicked = box.clickedButton()
+        if clicked is b_stop:
+            self._stop()
+            ans = False
+        elif self.cancel_token and self.cancel_token.is_cancelled():
+            ans = False
+        else:
+            ans = (ret == QtWidgets.QMessageBox.StandardButton.Yes)
         if self.worker:
-            self.worker.set_answer(ret == QtWidgets.QMessageBox.StandardButton.Yes)
+            self.worker.set_answer(ans)
 
-    def _confirm(self, prompt):
-        if self.worker is None:
-            return True
-        self.worker._ans_event.clear()
-        self.worker.confirm_signal.emit(prompt)
-        if not self.worker._ans_event.wait(timeout=None):
-            return False
-        return self.worker._answer
+    def _finalize_after_worker_exit(self, on_ready):
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=0.05)
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            QtCore.QTimer.singleShot(50, lambda: self._finalize_after_worker_exit(on_ready))
+            return
+        self._worker_thread = None
+        self.worker = None
+        on_ready()
+        if self._close_after_stop:
+            self._close_after_stop = False
+            QtCore.QTimer.singleShot(0, self.close)
 
     def _on_finished(self, result):
         from .migrator import write_report_file
         report, same = result["report"], result["same"]
-        self._set_running(False)
-        if self._worker_thread:
-            self._worker_thread.join(timeout=3)
-            self._worker_thread = None
-        self.worker = None
-        self._log("\n===== 完成 =====")
-        self._log("成功下载 %d 个模组" % len(report["ok"]))
-        for name, fname in report["ok"]:
-            self._log("  %s -> %s" % (name, fname))
-        if report["skipped"]:
-            self._log("跳过 %d 个（无法解析）：" % len(report["skipped"]))
-            for j, r in sorted(report["skipped"]):
-                self._log("  - %s（%s）" % (j, r))
-        if report["manual"]:
-            self._log("%d 个模组需要手动处理（详见报告文件）" % len(report["manual"]), "warn")
-            for jname, meta, why in report["manual"]:
-                self._log("  - %s（%s）" % (jname, why), "warn")
-        try:
-            f = write_report_file(report,
-                                  result.get("src_desc") or self._src_desc(),
-                                  result.get("dst_desc") or self._dst_desc())
-            self._log("\n报告已保存: %s" % f)
-        except OSError as e:
-            self._log("报告保存失败: %s" % e, "error")
+        is_cancelled = bool(report.get("cancelled") or (self.cancel_token and self.cancel_token.is_cancelled()))
 
-    def _on_failed(self, err):
-        self._set_running(False)
-        if self._worker_thread:
-            self._worker_thread.join(timeout=3)
-            self._worker_thread = None
-        self.worker = None
-        QtWidgets.QMessageBox.critical(self, "迁移失败", err)
-        self._log("\n错误: " + err, "error")
+        def _complete_ui():
+            self._set_task_state(TaskState.STOPPED if is_cancelled else TaskState.COMPLETED)
+            if is_cancelled:
+                self._log("\n===== 已停止 =====", "warn")
+                self._log("完整迁移成功 %d 个模组" % len(report["ok"]))
+                for name, fname in report["ok"]:
+                    self._log("  %s -> %s" % (name, fname))
+                if report.get("partial_installed"):
+                    self._log("已安装主文件但依赖尚未完成 %d 个模组：" % len(report["partial_installed"]), "warn")
+                    for name, fname, _src, note in report["partial_installed"]:
+                        self._log("  - %s -> %s（%s）" % (name, fname, note), "warn")
+                if report.get("cancelled_in_progress"):
+                    self._log("执行过程中被取消 %d 个模组" % len(report["cancelled_in_progress"]))
+                if report.get("cancelled_not_started"):
+                    self._log("因取消未执行 %d 个模组" % len(report["cancelled_not_started"]))
+                if report.get("pending_approval_unprocessed"):
+                    self._log("尚未处理的待审批项目 %d 个" % len(report["pending_approval_unprocessed"]), "warn")
+            else:
+                if report.get("partial_completion"):
+                    self._log("\n===== 部分完成 =====", "warn")
+                else:
+                    self._log("\n===== 完成 =====")
+                if report.get("checked"):
+                    self._log("已检查现有模组 %d 个" % len(report["checked"]))
+                    for name, jname in report["checked"]:
+                        self._log("  %s（%s）" % (name, jname))
+                if report["ok"] or not report.get("checked"):
+                    self._log("成功下载 %d 个模组" % len(report["ok"]))
+                    for name, fname in report["ok"]:
+                        self._log("  %s -> %s" % (name, fname))
+            if report.get("data_errors"):
+                self._log("数据文件复制失败 %d 项：" % len(report["data_errors"]), "error")
+                for derr in report["data_errors"]:
+                    ds = (" [存档不完整: %s]" % derr["dataset"]) if derr.get("incomplete_dataset") else ""
+                    self._log("  - [%s] %s（%s）%s" % (
+                        derr.get("category") or "data", derr.get("path") or "",
+                        derr.get("reason") or "", ds), "error")
+            if report.get("deferred_big_folders"):
+                self._log("暂缓迁移的 >5GB 大目录 %d 个：" % len(report["deferred_big_folders"]), "warn")
+                for lbl, _s, _d, sz in report["deferred_big_folders"]:
+                    self._log("  - %s（%s）" % (lbl, sz), "warn")
+            if report["skipped"]:
+                self._log("跳过 %d 个（无法解析）：" % len(report["skipped"]))
+                for j, r in sorted(report["skipped"]):
+                    self._log("  - %s（%s）" % (j, r))
+            if report["manual"]:
+                self._log("%d 个模组需要手动处理（详见报告文件）" % len(report["manual"]), "warn")
+                for jname, meta, why in report["manual"]:
+                    self._log("  - %s（%s）" % (jname, why), "warn")
+            try:
+                f = write_report_file(report,
+                                      result.get("src_desc") or self._src_desc(),
+                                      result.get("dst_desc") or self._dst_desc())
+                self._log("\n报告已保存: %s" % f)
+            except OSError as e:
+                self._log("报告保存失败: %s" % e, "error")
+
+        self._finalize_after_worker_exit(_complete_ui)
+
+    def _on_failed(self, err, partial=None):
+        from .migrator import write_report_file
+
+        def _fail_ui():
+            self._set_task_state(TaskState.FAILED)
+            self._log("\n错误: " + err, "error")
+            report_notice = ""
+            if partial:
+                p_report, _p_same, p_src, p_dst = partial
+                self._log("已完成的部分成果已保留：成功 %d 个模组" % len(p_report.get("ok", [])), "warn")
+                try:
+                    f = write_report_file(p_report, p_src or self._src_desc(), p_dst or self._dst_desc())
+                    self._log("部分迁移报告已保存: %s" % f, "warn")
+                    report_notice = "\n\n已完成的部分成果已保留，部分迁移报告已保存至：\n%s" % f
+                except OSError as rep_err:
+                    self._log("部分迁移报告保存失败: %s" % rep_err, "error")
+                    report_notice = "\n\n部分迁移报告保存失败: %s" % rep_err
+            if not self._close_after_stop:
+                QtWidgets.QMessageBox.critical(self, "迁移失败", err + report_notice)
+
+        self._finalize_after_worker_exit(_fail_ui)
 
     def _src_desc(self):
         base = self.src_root_edit.text().strip()
@@ -733,16 +1199,21 @@ class MainWindow(QtWidgets.QWidget):
 
     def closeEvent(self, event):
         if self._worker_thread and self._worker_thread.is_alive():
-            ret = QtWidgets.QMessageBox.question(
-                self, "退出", "迁移仍在进行中，确定退出？",
-                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-                QtWidgets.QMessageBox.StandardButton.No)
-            if ret != QtWidgets.QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
-            if self.stop_event:
-                self.stop_event.set()
-            self._worker_thread.join(timeout=5)
+            if not self._close_after_stop:
+                ret = QtWidgets.QMessageBox.question(
+                    self, "退出", "迁移仍在进行中，确定停止并退出？",
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.No)
+                if ret != QtWidgets.QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
+                self._close_after_stop = True
+                self._log("正在安全停止后台任务后退出，请稍候……", "warn")
+                self._stop()
+            # Cooperatively wait for worker thread to finish cleanly without abandoning it;
+            # once `_finalize_after_worker_exit` sees thread exit, it triggers `self.close()`.
+            event.ignore()
+            return
         if self._vf_thread and self._vf_thread.is_alive():
             self._vf_thread.join(timeout=2)
         event.accept()

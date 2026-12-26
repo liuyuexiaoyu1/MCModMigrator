@@ -31,11 +31,18 @@ def main():
         vdir = os.path.join(mc, "versions", ver)
         os.makedirs(os.path.join(vdir, "mods"), exist_ok=True)
         open(os.path.join(vdir, ver + ".json"), "w", encoding="utf-8").write(
-            json.dumps({"libraries": [{"name": "net.fabricmc:fabric-loader:0.15.10"}]}))
+            json.dumps({
+                "id": ver,
+                "inheritsFrom": "1.20.1",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "libraries": [{"name": "net.fabricmc:fabric-loader:0.15.10"}],
+            }))
     make_jar(os.path.join(src, "versions", "1.20.1-fabric", "mods", "sodium_extra.jar"),
-             {"id": "sodium-extra", "name": "Sodium Extra"})
+             {"id": "sodium-extra", "name": "Sodium Extra", "version": "0.0.1",
+              "contact": {"sources": "https://github.com/FlashyReese/sodium-extra-fabric"}})
     make_jar(os.path.join(src, "versions", "1.20.1-fabric", "mods", "jade.jar"),
-             {"id": "jade", "name": "Jade"})
+             {"id": "jade", "name": "Jade", "version": "0.0.1",
+              "contact": {"sources": "https://github.com/Snownee/Jade"}})
     os.makedirs(os.path.join(src, "versions", "1.20.1-fabric", "config"), exist_ok=True)
     open(os.path.join(src, "versions", "1.20.1-fabric", "config", "test.toml"), "w").write("x")
 

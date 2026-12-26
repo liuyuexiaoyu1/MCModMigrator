@@ -199,7 +199,10 @@ try:
 
     print("== 5. 版本兼容判断 ==")
     ok(mm.ver_compatible("1.20.1", "1.20.1"), "精确一致")
-    ok(mm.ver_compatible("1.20.1", "1.20"), "前缀兼容 (1.20.1 ⊃ 1.20)")
+    ok(mm.ver_compatible("1.20", "1.20.1"), "同桶保守兼容 (1.20 -> 1.20.1)")
+    ok(not mm.ver_compatible("1.20.1", "1.20"), "拒绝高补丁向低补丁降级 (1.20.1 -> 1.20)")
+    ok(not mm.ver_compatible("1.20.6", "1.20"), "拒绝跨破坏性边界 (1.20.6 -> 1.20)")
+    ok(not mm.ver_compatible("1.20.4", "1.20.5"), "拒绝跨破坏性边界 (1.20.4 -> 1.20.5)")
     ok(not mm.ver_compatible("1.21.1", "1.20.1"), "不兼容")
 
     print("== 6. wrapper 模组嵌套解析 ==")
@@ -1069,6 +1072,7 @@ try:
                  "fileDate": "2026-01-01T00:00:00Z", "gameVersions": ["1.20.1"]}]
 
     try:
+        _cf.cf_post = lambda *a, **k: None
         _cf.cf_search = cf_search15
         _cf.cf_files = cf_files15
         _cf._cf_download_file = cf_dl15
