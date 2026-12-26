@@ -42,7 +42,13 @@ jobs:
 
       - name: Run unit tests
         shell: bash
-        run: python tests/test_core.py
+        run: |
+          python tests/test_core.py
+          python tests/test_file_safety.py
+          python tests/test_query_engine.py
+          python tests/test_client_binding.py
+          python tests/test_cancellation.py
+          python tests/test_fault_recovery.py
 
       - name: Build binary
         shell: bash
